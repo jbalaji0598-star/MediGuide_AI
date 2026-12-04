@@ -1,6 +1,7 @@
 
 from pathlib import Path
 import tomllib
+import time
 
 import streamlit as st
 from google import genai
@@ -19,6 +20,8 @@ VECTOR_DIMENSIONS = 768
 
 TOP_K = 3
 
+MAX_RETRIES = 4
+
 
 # ==========================================
 # 2. LOAD API SECRETS
@@ -32,7 +35,7 @@ def load_medical_secrets():
         "QDRANT_API_KEY"
     ]
 
-    # First try Streamlit Cloud secrets
+    # Streamlit Cloud secrets
     try:
         secrets = st.secrets
 
@@ -93,30 +96,88 @@ def get_gemini_client():
 
 
 # ==========================================
-# 4. GENERATE GEMINI RESPONSE
+# 4. CHECK RETRYABLE ERRORS
+# ==========================================
+
+def is_retryable_error(error):
+
+    error_message = str(error).upper()
+
+    retryable_errors = [
+        "429",
+        "500",
+        "502",
+        "503",
+        "504",
+        "RESOURCE_EXHAUSTED",
+        "UNAVAILABLE",
+        "INTERNAL",
+        "DEADLINE_EXCEEDED",
+        "TOO MANY REQUESTS",
+        "SERVICE UNAVAILABLE",
+        "INTERNAL SERVER ERROR"
+    ]
+
+    return any(
+        error_code in error_message
+        for error_code in retryable_errors
+    )
+
+
+# ==========================================
+# 5. GENERATE GEMINI RESPONSE WITH RETRIES
 # ==========================================
 
 def generate_gemini_response(prompt):
 
     client = get_gemini_client()
 
-    response = client.models.generate_content(
-        model=GENERATION_MODEL,
-        contents=prompt
+    for attempt in range(MAX_RETRIES):
+
+        try:
+
+            response = client.models.generate_content(
+                model=GENERATION_MODEL,
+                contents=prompt
+            )
+
+            answer = response.text
+
+            if not answer:
+                raise RuntimeError(
+                    "Gemini returned an empty response."
+                )
+
+            return answer.strip()
+
+        except Exception as error:
+
+            if (
+                not is_retryable_error(error)
+                or attempt == MAX_RETRIES - 1
+            ):
+                raise
+
+            wait_time = 2 ** (attempt + 1)
+
+            print(
+                f"Gemini temporary error: {error}"
+            )
+
+            print(
+                f"Retry attempt {attempt + 1} "
+                f"of {MAX_RETRIES - 1}"
+            )
+
+            time.sleep(wait_time)
+
+    raise RuntimeError(
+        "Gemini failed after multiple retry attempts."
     )
-
-    answer = response.text
-
-    if not answer:
-        raise RuntimeError(
-            "Gemini returned an empty response."
-        )
-
-    return answer.strip()
 
 
 # ==========================================
-# 5. CONNECT TO QDRANT
+# 6. CONNECT TO QDRANT
 # ==========================================
 
 def get_qdrant_client():
@@ -138,38 +199,71 @@ def get_qdrant_client():
 
 
 # ==========================================
-# 6. GENERATE TEXT EMBEDDING
+# 7. GENERATE QUESTION EMBEDDING WITH RETRIES
 # ==========================================
 
 def generate_question_embedding(question):
 
     client = get_gemini_client()
 
-    response = client.models.embed_content(
-        model=EMBEDDING_MODEL,
-        contents=question,
-        config={
-            "output_dimensionality": VECTOR_DIMENSIONS
-        }
+    for attempt in range(MAX_RETRIES):
+
+        try:
+
+            response = client.models.embed_content(
+                model=EMBEDDING_MODEL,
+                contents=question,
+                config={
+                    "output_dimensionality": VECTOR_DIMENSIONS
+                }
+            )
+
+            if not response.embeddings:
+                raise RuntimeError(
+                    "Gemini did not return an embedding."
+                )
+
+            embedding = response.embeddings[0].values
+
+            if (
+                not embedding
+                or len(embedding) != VECTOR_DIMENSIONS
+            ):
+                raise RuntimeError(
+                    "Question embedding dimensions "
+                    "do not match Qdrant."
+                )
+
+            return embedding
+
+        except Exception as error:
+
+            if (
+                not is_retryable_error(error)
+                or attempt == MAX_RETRIES - 1
+            ):
+                raise
+
+            wait_time = 2 ** (attempt + 1)
+
+            print(
+                f"Gemini embedding temporary error: {error}"
+            )
+
+            print(
+                f"Embedding retry attempt "
+                f"{attempt + 1} of {MAX_RETRIES - 1}"
+            )
+
+            time.sleep(wait_time)
+
+    raise RuntimeError(
+        "Gemini embedding failed after multiple retries."
     )
-
-    if not response.embeddings:
-        raise RuntimeError(
-            "Gemini did not return an embedding."
-        )
-
-    embedding = response.embeddings[0].values
-
-    if not embedding or len(embedding) != VECTOR_DIMENSIONS:
-        raise RuntimeError(
-            "Question embedding dimensions do not match Qdrant."
-        )
-
-    return embedding
 
 
 # ==========================================
-# 7. VALIDATE MEDICAL QUESTIONS
+# 8. VALIDATE MEDICAL QUESTIONS
 # ==========================================
 
 def is_medical_question(question, chat_history=None):
@@ -241,7 +335,7 @@ Classification:
 
 
 # ==========================================
-# 8. MAIN MEDICAL RAG FUNCTION
+# 9. MAIN MEDICAL RAG FUNCTION
 # ==========================================
 
 def get_medical_answer(question, chat_history=None):
