@@ -2,3 +2,5 @@ streamlit
 chromadb
 pypdf
 langchain-text-splitters
+google-genai
+qdrant-client

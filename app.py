@@ -1,8 +1,10 @@
 
 import streamlit as st
-import chromadb
 from pathlib import Path
 from collections import Counter
+import tomllib
+
+from qdrant_client import QdrantClient
 from utils.medical_rag import get_medical_answer
 
 
@@ -29,50 +31,134 @@ st.session_state.setdefault("confirm_clear", False)
 
 
 # =====================================================
-# 3. DATABASE CONFIGURATION
+# 3. DATABASE CONFIGURATION - QDRANT CLOUD
 # =====================================================
 
-BASE_DIR = Path(__file__).resolve().parent
-
-CHROMA_PATH = BASE_DIR / "database" / "chroma_db"
-
 COLLECTION_NAME = "mediguide_medical_docs"
+
+
+def load_app_secrets():
+
+    required_keys = [
+        "GEMINI_API_KEY",
+        "QDRANT_URL",
+        "QDRANT_API_KEY"
+    ]
+
+    # Streamlit Cloud secrets
+    try:
+        secrets = st.secrets
+
+        if all(key in secrets for key in required_keys):
+
+            return {
+                key: str(secrets[key]).strip()
+                for key in required_keys
+            }
+
+    except Exception:
+        pass
+
+    # Local development secrets
+    base_dir = Path(__file__).resolve().parent
+
+    secrets_path = (
+        base_dir
+        / ".streamlit"
+        / "secrets.toml"
+    )
+
+    if not secrets_path.exists():
+
+        raise FileNotFoundError(
+            "Secrets file not found. "
+            "Check .streamlit/secrets.toml"
+        )
+
+    with secrets_path.open("rb") as file:
+        secrets = tomllib.load(file)
+
+    missing_keys = [
+        key for key in required_keys
+        if key not in secrets
+    ]
+
+    if missing_keys:
+
+        raise ValueError(
+            f"Missing configuration keys: {missing_keys}"
+        )
+
+    return {
+        key: str(secrets[key]).strip()
+        for key in required_keys
+    }
+
+
+@st.cache_resource
+def get_database_client():
+
+    secrets = load_app_secrets()
+
+    client = QdrantClient(
+        url=secrets["QDRANT_URL"],
+        api_key=secrets["QDRANT_API_KEY"]
+    )
+
+    return client
 
 
 def get_database_statistics():
 
     try:
-        client = chromadb.PersistentClient(
-            path=str(CHROMA_PATH)
+
+        client = get_database_client()
+
+        if not client.collection_exists(COLLECTION_NAME):
+
+            raise RuntimeError(
+                "Qdrant collection does not exist."
+            )
+
+        count_result = client.count(
+            collection_name=COLLECTION_NAME,
+            exact=True
         )
 
-        collection = client.get_collection(
-            name=COLLECTION_NAME
-        )
-
-        total_chunks = collection.count()
-
-        data = collection.get(
-            include=["metadatas"]
-        )
-
-        metadatas = data.get("metadatas") or []
+        total_chunks = count_result.count
 
         documents = set()
         page_count = Counter()
 
-        for metadata in metadatas:
+        # Read document metadata from Qdrant
+        offset = None
 
-            if not metadata:
-                continue
+        while True:
 
-            source = metadata.get(
-                "source",
-                "Unknown document"
+            records, next_offset = client.scroll(
+                collection_name=COLLECTION_NAME,
+                limit=100,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False
             )
 
-            documents.add(str(source))
-            page_count[str(source)] += 1
+            for record in records:
+
+                metadata = record.payload or {}
+
+                source = metadata.get(
+                    "source",
+                    "Unknown document"
+                )
+
+                documents.add(str(source))
+                page_count[str(source)] += 1
+
+            if next_offset is None:
+                break
+
+            offset = next_offset
 
         return {
             "available": True,
@@ -99,38 +185,26 @@ def get_database_statistics():
 st.markdown("""
 <style>
 
-/* Main background */
-
 .stApp {
     background-color: #F8FAFC;
 }
-
-/* Main page spacing */
 
 .block-container {
     padding-top: 2rem;
     padding-bottom: 2rem;
 }
 
-/* Main headings */
-
 h1, h2, h3 {
     color: #17365D !important;
 }
-
-/* Main text */
 
 .stApp p {
     color: #334155;
 }
 
-/* Sidebar background */
-
 section[data-testid="stSidebar"] {
     background-color: #142B4A;
 }
-
-/* Sidebar headings and text */
 
 section[data-testid="stSidebar"] h1,
 section[data-testid="stSidebar"] h2,
@@ -140,21 +214,15 @@ section[data-testid="stSidebar"] label {
     color: #FFFFFF !important;
 }
 
-/* Sidebar buttons */
-
 section[data-testid="stSidebar"] .stButton button {
     width: 100%;
     min-height: 42px;
     border-radius: 8px;
 }
 
-/* Welcome section */
-
 div[data-testid="stVerticalBlockBorderWrapper"] {
     border-radius: 14px;
 }
-
-/* Chat messages */
 
 div[data-testid="stChatMessage"] {
     background-color: #FFFFFF;
@@ -163,21 +231,15 @@ div[data-testid="stChatMessage"] {
     padding: 12px;
 }
 
-/* Footer */
-
 .footer-text {
     text-align: center;
     color: #64748B;
     font-size: 13px;
 }
 
-/* Buttons */
-
 .stButton button {
     border-radius: 8px;
 }
-
-/* Metrics */
 
 div[data-testid="stMetric"] {
     background-color: #FFFFFF;
@@ -241,12 +303,36 @@ def process_question(question):
             "content": (
                 "Sorry, something went wrong while generating "
                 "your answer.\n\n"
-                "Please check that Ollama and MediGuide AI "
-                "services are running.\n\n"
+                "Please check your Gemini API and Qdrant Cloud "
+                "connections.\n\n"
                 f"Error: {error}"
             ),
             "sources": []
         })
+
+
+def display_sources(sources):
+
+    if not sources:
+        return
+
+    with st.expander("📚 View Sources"):
+
+        for source in sources:
+
+            pdf_name = source.get(
+                "pdf",
+                "Unknown document"
+            )
+
+            page_number = source.get(
+                "page",
+                "Unknown"
+            )
+
+            st.text(
+                f"PDF: {pdf_name} | Page: {page_number}"
+            )
 
 
 # =====================================================
@@ -254,8 +340,6 @@ def process_question(question):
 # =====================================================
 
 with st.sidebar:
-
-    # Branding
 
     st.markdown(
         "<div style='text-align:center; font-size:45px;'>🩺</div>",
@@ -345,13 +429,11 @@ with st.sidebar:
 
     st.divider()
 
-    # System information
-
     st.subheader("🟢 System Information")
 
     st.caption("MediGuide AI Application")
 
-    st.caption("Medical RAG Assistant")
+    st.caption("Gemini + Qdrant RAG Assistant")
 
     st.divider()
 
@@ -372,6 +454,7 @@ with header_col1:
 
 with header_col2:
     st.title("MediGuide AI")
+
     st.caption(
         "Your AI-Powered Medical Document Assistant"
     )
@@ -384,8 +467,6 @@ st.divider()
 # =====================================================
 
 if st.session_state.selected_page == "Home":
-
-    # Welcome card - Streamlit native components
 
     with st.container(border=True):
 
@@ -432,8 +513,6 @@ if st.session_state.selected_page == "Home":
 
     st.subheader("💬 Chat with MediGuide AI")
 
-    # Display conversation
-
     for message in st.session_state.messages:
 
         with st.chat_message(message["role"]):
@@ -442,16 +521,9 @@ if st.session_state.selected_page == "Home":
 
             if message["role"] == "assistant":
 
-                sources = message.get("sources", [])
-
-                if sources:
-
-                    with st.expander("📚 View Sources"):
-
-                        for source in sources:
-                            st.write(source)
-
-    # Chat input
+                display_sources(
+                    message.get("sources", [])
+                )
 
     typed_question = st.chat_input(
         "Ask your medical document question here..."
@@ -519,13 +591,22 @@ elif st.session_state.selected_page == "Dashboard":
 
         if stats["documents"]:
 
-            chart_data = {
-                document: count
-                for document, count
-                in stats["page_counts"].items()
-            }
+            for document in stats["documents"]:
 
-            st.bar_chart(chart_data)
+                count = stats["page_counts"][document]
+
+                st.write(f"📄 **{document}**")
+
+                st.progress(
+                    min(
+                        count / max(stats["chunks"], 1),
+                        1.0
+                    )
+                )
+
+                st.caption(
+                    f"{count} indexed chunks"
+                )
 
         else:
 
@@ -534,7 +615,7 @@ elif st.session_state.selected_page == "Dashboard":
     else:
 
         st.warning(
-            "Could not connect to the ChromaDB knowledge base."
+            "Could not connect to the Qdrant knowledge base."
         )
 
         st.caption(
@@ -572,14 +653,9 @@ elif st.session_state.selected_page == "Chat History":
 
                 if message["role"] == "assistant":
 
-                    sources = message.get("sources", [])
-
-                    if sources:
-
-                        st.caption("Sources")
-
-                        for source in sources:
-                            st.write(source)
+                    display_sources(
+                        message.get("sources", [])
+                    )
 
     else:
 
@@ -693,11 +769,13 @@ elif st.session_state.selected_page == "Settings":
 
         st.write("**Framework:** Streamlit")
 
-        st.write("**Language Model:** llama3.2:3b")
+        st.write("**Language Model:** gemini-3.5-flash-lite")
 
-        st.write("**Embedding Model:** nomic-embed-text:latest")
+        st.write("**Embedding Model:** gemini-embedding-2")
 
-        st.write("**Vector Database:** ChromaDB")
+        st.write("**Embedding Dimensions:** 768")
+
+        st.write("**Vector Database:** Qdrant Cloud")
 
         st.write(
             "**Architecture:** Retrieval-Augmented Generation (RAG)"
@@ -711,16 +789,21 @@ elif st.session_state.selected_page == "Settings":
 
     if stats["available"]:
 
-        st.success("ChromaDB connection successful.")
+        st.success("Qdrant Cloud connection successful.")
 
         st.metric(
             "Total Indexed Chunks",
             stats["chunks"]
         )
 
+        st.metric(
+            "Total Indexed Documents",
+            len(stats["documents"])
+        )
+
     else:
 
-        st.error("ChromaDB connection failed.")
+        st.error("Qdrant Cloud connection failed.")
 
         st.caption(
             stats.get("error", "Unknown database error")

@@ -1,41 +1,175 @@
 
 from pathlib import Path
-import chromadb
-import urllib.request
-import json
+import tomllib
+
+import streamlit as st
+from google import genai
+from qdrant_client import QdrantClient
 
 
 # ==========================================
-# 1. HELPER FUNCTION: COMMUNICATE WITH OLLAMA
+# 1. CONFIGURATION
 # ==========================================
 
-def generate_ollama_response(prompt):
+GENERATION_MODEL = "gemini-3.5-flash-lite"
+EMBEDDING_MODEL = "gemini-embedding-2"
 
-    generate_url = "http://localhost:11434/api/generate"
+COLLECTION_NAME = "mediguide_medical_docs"
+VECTOR_DIMENSIONS = 768
 
-    generate_payload = {
-        "model": "llama3.2:3b",
-        "prompt": prompt,
-        "stream": False
-    }
+TOP_K = 3
 
-    generate_request = urllib.request.Request(
-        generate_url,
-        data=json.dumps(generate_payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST"
+
+# ==========================================
+# 2. LOAD API SECRETS
+# ==========================================
+
+def load_medical_secrets():
+
+    required_keys = [
+        "GEMINI_API_KEY",
+        "QDRANT_URL",
+        "QDRANT_API_KEY"
+    ]
+
+    # First try Streamlit Cloud secrets
+    try:
+        secrets = st.secrets
+
+        if all(key in secrets for key in required_keys):
+            return {
+                key: str(secrets[key]).strip()
+                for key in required_keys
+            }
+
+    except Exception:
+        pass
+
+    # Local development secrets
+    project_folder = Path(__file__).resolve().parent.parent
+
+    secrets_path = (
+        project_folder
+        / ".streamlit"
+        / "secrets.toml"
     )
 
-    with urllib.request.urlopen(generate_request) as response:
-        generate_result = json.loads(
-            response.read().decode("utf-8")
+    if not secrets_path.exists():
+        raise FileNotFoundError(
+            "Secrets file not found. "
+            "Check your .streamlit/secrets.toml file."
         )
 
-    return generate_result["response"]
+    with secrets_path.open("rb") as file:
+        secrets = tomllib.load(file)
+
+    missing_keys = [
+        key for key in required_keys
+        if key not in secrets
+    ]
+
+    if missing_keys:
+        raise ValueError(
+            f"Missing configuration keys: {missing_keys}"
+        )
+
+    return {
+        key: str(secrets[key]).strip()
+        for key in required_keys
+    }
 
 
 # ==========================================
-# 2. VALIDATE MEDICAL QUESTIONS
+# 3. CONNECT TO GEMINI
+# ==========================================
+
+def get_gemini_client():
+
+    secrets = load_medical_secrets()
+
+    return genai.Client(
+        api_key=secrets["GEMINI_API_KEY"]
+    )
+
+
+# ==========================================
+# 4. GENERATE GEMINI RESPONSE
+# ==========================================
+
+def generate_gemini_response(prompt):
+
+    client = get_gemini_client()
+
+    response = client.models.generate_content(
+        model=GENERATION_MODEL,
+        contents=prompt
+    )
+
+    answer = response.text
+
+    if not answer:
+        raise RuntimeError(
+            "Gemini returned an empty response."
+        )
+
+    return answer.strip()
+
+
+# ==========================================
+# 5. CONNECT TO QDRANT
+# ==========================================
+
+def get_qdrant_client():
+
+    secrets = load_medical_secrets()
+
+    client = QdrantClient(
+        url=secrets["QDRANT_URL"],
+        api_key=secrets["QDRANT_API_KEY"]
+    )
+
+    if not client.collection_exists(COLLECTION_NAME):
+        raise RuntimeError(
+            f"Qdrant collection '{COLLECTION_NAME}' "
+            "does not exist."
+        )
+
+    return client
+
+
+# ==========================================
+# 6. GENERATE TEXT EMBEDDING
+# ==========================================
+
+def generate_question_embedding(question):
+
+    client = get_gemini_client()
+
+    response = client.models.embed_content(
+        model=EMBEDDING_MODEL,
+        contents=question,
+        config={
+            "output_dimensionality": VECTOR_DIMENSIONS
+        }
+    )
+
+    if not response.embeddings:
+        raise RuntimeError(
+            "Gemini did not return an embedding."
+        )
+
+    embedding = response.embeddings[0].values
+
+    if not embedding or len(embedding) != VECTOR_DIMENSIONS:
+        raise RuntimeError(
+            "Question embedding dimensions do not match Qdrant."
+        )
+
+    return embedding
+
+
+# ==========================================
+# 7. VALIDATE MEDICAL QUESTIONS
 # ==========================================
 
 def is_medical_question(question, chat_history=None):
@@ -47,8 +181,11 @@ def is_medical_question(question, chat_history=None):
 
     for message in chat_history[-6:]:
 
+        role = message.get("role", "unknown")
+        content = message.get("content", "")
+
         conversation += (
-            f"{message['role']}: {message['content']}\n"
+            f"{role}: {content}\n"
         )
 
     validation_prompt = f"""
@@ -93,7 +230,7 @@ Latest User Question:
 Classification:
 """
 
-    result = generate_ollama_response(
+    result = generate_gemini_response(
         validation_prompt
     ).strip().upper()
 
@@ -104,7 +241,7 @@ Classification:
 
 
 # ==========================================
-# 3. MAIN MEDICAL RAG FUNCTION
+# 8. MAIN MEDICAL RAG FUNCTION
 # ==========================================
 
 def get_medical_answer(question, chat_history=None):
@@ -112,7 +249,9 @@ def get_medical_answer(question, chat_history=None):
     if chat_history is None:
         chat_history = []
 
+    # --------------------------------------
     # STEP 1: VALIDATE USER QUESTION
+    # --------------------------------------
 
     if not is_medical_question(question, chat_history):
 
@@ -126,33 +265,41 @@ def get_medical_answer(question, chat_history=None):
 
         return polite_reply, []
 
-    # STEP 2: UNDERSTAND CONVERSATION HISTORY
+    # --------------------------------------
+    # STEP 2: PREPARE CONVERSATION HISTORY
+    # --------------------------------------
 
     conversation = ""
 
     for message in chat_history[-6:]:
 
-        role = message["role"]
-        content = message["content"]
+        role = message.get("role", "unknown")
+        content = message.get("content", "")
 
-        conversation += f"{role}: {content}\n"
+        conversation += (
+            f"{role}: {content}\n"
+        )
 
+    # --------------------------------------
     # STEP 3: REWRITE FOLLOW-UP QUESTION
+    # --------------------------------------
 
     if conversation.strip():
 
         rewrite_prompt = f"""
-You are a question rewriting assistant.
+You are a medical search question rewriting assistant.
 
-Use the conversation history to understand the
-latest user question.
+Use conversation history to understand the latest
+user question.
 
 Rewrite the latest question as a standalone
 medical search question.
 
-Do not answer the question.
-Do not add new medical information.
-Return only the rewritten question.
+Rules:
+- Do not answer the question.
+- Do not add new medical information.
+- Preserve the original meaning.
+- Return only the rewritten question.
 
 Conversation History:
 {conversation}
@@ -163,7 +310,7 @@ Latest User Question:
 Standalone Search Question:
 """
 
-        search_question = generate_ollama_response(
+        search_question = generate_gemini_response(
             rewrite_prompt
         ).strip()
 
@@ -173,115 +320,139 @@ Standalone Search Question:
     else:
         search_question = question
 
-    # STEP 4: CONNECT TO CHROMADB
+    # --------------------------------------
+    # STEP 4: GENERATE QUESTION EMBEDDING
+    # --------------------------------------
 
-    project_folder = Path(__file__).resolve().parent.parent
-
-    database_folder = project_folder / "database" / "chroma_db"
-
-    client = chromadb.PersistentClient(
-        path=str(database_folder)
+    question_embedding = generate_question_embedding(
+        search_question
     )
 
-    collection = client.get_collection(
-        name="mediguide_medical_docs"
+    # --------------------------------------
+    # STEP 5: RETRIEVE DOCUMENTS FROM QDRANT
+    # --------------------------------------
+
+    qdrant_client = get_qdrant_client()
+
+    search_result = qdrant_client.query_points(
+        collection_name=COLLECTION_NAME,
+        query=question_embedding,
+        limit=TOP_K,
+        with_payload=True
     )
 
-    # STEP 5: GENERATE QUESTION EMBEDDING
+    retrieved_points = search_result.points
 
-    embedding_url = "http://localhost:11434/api/embed"
+    if not retrieved_points:
 
-    embedding_payload = {
-        "model": "nomic-embed-text:latest",
-        "input": search_question
-    }
-
-    embedding_request = urllib.request.Request(
-        embedding_url,
-        data=json.dumps(embedding_payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST"
-    )
-
-    with urllib.request.urlopen(embedding_request) as response:
-        embedding_result = json.loads(
-            response.read().decode("utf-8")
+        return (
+            "The provided medical document does not contain "
+            "enough information to answer this question. "
+            "Please consult a qualified healthcare professional "
+            "for further guidance.",
+            []
         )
 
-    question_embedding = embedding_result["embeddings"][0]
-
-    # STEP 6: RETRIEVE RELEVANT MEDICAL DOCUMENTS
-
-    results = collection.query(
-        query_embeddings=[question_embedding],
-        n_results=3
-    )
-
-    documents = results["documents"][0]
-    metadatas = results["metadatas"][0]
+    # --------------------------------------
+    # STEP 6: BUILD MEDICAL CONTEXT
+    # --------------------------------------
 
     context = ""
 
-    for i, document in enumerate(documents):
-
-        metadata = metadatas[i]
-
-        context += f"""
-Source: {metadata['source']}
-Page: {metadata['page']}
-Content:
-{document}
-"""
-
-    # STEP 7: GENERATE MEDICAL ANSWER
-
-    generate_prompt = f"""
-You are MediGuide AI, an educational medical
-information assistant.
-
-Answer using only the medical context provided.
-
-Use conversation history only to understand
-the user's follow-up question.
-
-Do not use previous AI answers as medical evidence.
-
-If the answer is not available in the medical
-context, say:
-"The provided medical document does not contain enough information."
-
-Do not diagnose diseases or prescribe medicines.
-
-Conversation History:
-{conversation}
-
-Medical Context:
-{context}
-
-User Question:
-{question}
-
-Answer:
-"""
-
-    answer = generate_ollama_response(
-        generate_prompt
-    )
-
-    # STEP 8: COLLECT SOURCE REFERENCES
-
     sources = []
 
-    for metadata in metadatas:
+    for index, point in enumerate(retrieved_points, start=1):
+
+        metadata = point.payload or {}
+
+        document_text = metadata.get("text", "")
+
+        if not document_text:
+            continue
+
+        source_name = metadata.get(
+            "source",
+            "Unknown source"
+        )
+
+        page_number = metadata.get(
+            "page",
+            "Unknown"
+        )
+
+        context += f"""
+Document {index}
+
+Source: {source_name}
+Page: {page_number}
+
+Content:
+{document_text}
+
+"""
 
         source = {
-            "pdf": metadata["source"],
-            "page": metadata["page"]
+            "pdf": source_name,
+            "page": page_number
         }
 
         if source not in sources:
             sources.append(source)
 
-    # STEP 9: RETURN ANSWER AND SOURCES
+    if not context.strip():
+
+        return (
+            "The provided medical document does not contain "
+            "enough information to answer this question.",
+            []
+        )
+
+    # --------------------------------------
+    # STEP 7: GENERATE MEDICAL ANSWER
+    # --------------------------------------
+
+    generate_prompt = f"""
+You are MediGuide AI, an educational medical
+document assistant.
+
+Your task is to answer the user's medical question
+using the retrieved medical document context.
+
+STRICT RULES:
+
+1. Use only the information available in the medical context.
+2. Do not invent medical facts or unsupported information.
+3. If the answer is not available in the context, clearly say:
+   "The provided medical document does not contain enough information."
+4. Do not diagnose diseases.
+5. Do not prescribe medicines or recommend individual dosages.
+6. Explain medical concepts in simple, understandable language.
+7. If appropriate, organize the answer using short headings
+   and bullet points.
+8. Never treat previous AI responses as medical evidence.
+9. If the retrieved context contains conflicting information,
+   mention that the document contains conflicting information.
+10. The document is for educational reference and is not
+    a substitute for professional medical advice.
+
+Conversation History:
+{conversation}
+
+Retrieved Medical Document Context:
+{context}
+
+Latest User Question:
+{question}
+
+Medical Answer:
+"""
+
+    answer = generate_gemini_response(
+        generate_prompt
+    )
+
+    # --------------------------------------
+    # STEP 8: RETURN ANSWER AND SOURCES
+    # --------------------------------------
 
     return answer, sources
