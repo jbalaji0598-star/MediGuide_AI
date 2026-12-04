@@ -22,3 +22,4 @@ app_backup*.py
 # System files
 .DS_Store
 Thumbs.db
+.venv312/
